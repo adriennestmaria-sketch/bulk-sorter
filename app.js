@@ -1,0 +1,507 @@
+// Bulk Sorter: live Pokémon card sorter that runs in the phone's browser.
+(function () {
+  'use strict';
+
+  // ---- tuning (same values as the Mac version) -----------------------------
+  const MATCH_MAX = 175;       // worse than this = can't identify (bits out of 512)
+  const REPRINT_MARGIN = 14;   // cards this close to the best are treated as possible reprints
+  const VOTES_NEEDED = 3;      // same answer this many times of the last 6 looks
+  const TRACK_TIMEOUT = 800;   // ms a card can vanish before it counts as removed
+  const DETECT_MAX_SIDE = 960; // cards are found on a copy this size
+  const PRICE_TTL = 24 * 3600 * 1000;
+  const TCGDEX = 'https://api.tcgdex.net/v2/en/cards/';
+  const REGULAR = ['normal', 'holofoil', 'unlimited-holofoil', 'unlimited', '1st-edition-holofoil', '1st-edition'];
+  const COLUMNS = ['Scanned at', 'Status', 'Card', 'Set', 'Number', 'Rarity', 'Variant', 'Price (USD)',
+    'Reverse holo price (USD)', 'TCGplayer', 'eBay sold listings', 'Card ID', 'Scan ID'];
+  const COLORS = { keep: '#3cc83c', bulk: '#e63232', check: '#f0d200', noprice: '#f0d200',
+    unknown: '#ff8c00', looking: '#aaaaaa', pricing: '#aaaaaa' };
+  const STATUS = { keep: 'Keep', bulk: 'Bulk', check: 'Check', noprice: 'No price' };
+
+  const $ = id => document.getElementById(id);
+  const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
+  const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Phone storage is full: download and clear the log'); } };
+
+  const settings = Object.assign({ threshold: 0.5, sheetUrl: '', sheetToken: '', sound: true, bulkSound: false },
+    load('bs.settings', {}));
+  let cv = null, data = null, reverseMode = false;
+  let tracks = [], nextTrackId = 1;
+  let log = load('bs.log', []);              // every logged card (rows as objects)
+  let sessionRows = [];                       // this session's rows, newest last (for undo)
+  let stats = { scanned: 0, kept: 0, value: 0 };
+
+  // ---- feedback -------------------------------------------------------------
+  let toastTimer = null;
+  function toast(msg, ms = 2500) {
+    const t = $('toast'); t.textContent = msg; t.style.display = 'block';
+    clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.style.display = 'none'; }, ms);
+  }
+  let audio = null;
+  function tone(freqs, dur, vol) {
+    if (!audio) return;
+    const now = audio.currentTime;
+    freqs.forEach((f, i) => {
+      const o = audio.createOscillator(), g = audio.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      const t0 = now + i * dur * 0.6;
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(vol, t0 + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+      o.connect(g).connect(audio.destination); o.start(t0); o.stop(t0 + dur + 0.02);
+    });
+  }
+  const chime = kind => {
+    if (kind === 'keep' && settings.sound) tone([880, 1320], 0.25, 0.35);
+    else if (kind === 'bulk' && settings.bulkSound) tone([220], 0.08, 0.15);
+    else if (kind === 'undo') tone([660, 440], 0.15, 0.25);
+  };
+
+  // ---- prices ---------------------------------------------------------------
+  const priceCache = load('bs.prices', {});
+  const pricePending = new Set();
+  let priceSaveTimer = null;
+  function summarize(card) {
+    const tcp = (card.pricing || {}).tcgplayer || {};
+    const val = e => e ? (e.marketPrice ?? e.midPrice ?? e.lowPrice ?? null) : null;
+    const out = { rarity: card.rarity || '', regular: null, reverse: null, variant: null, productId: null, source: null };
+    for (const v of REGULAR) {
+      const p = val(tcp[v]);
+      if (p != null) { Object.assign(out, { regular: +p, variant: v, productId: tcp[v].productId, source: 'TCGplayer' }); break; }
+    }
+    const rp = val(tcp['reverse-holofoil']);
+    if (rp != null) {
+      out.reverse = +rp;
+      out.productId = out.productId || tcp['reverse-holofoil'].productId;
+      if (out.regular == null) Object.assign(out, { regular: +rp, variant: 'reverse-holofoil', source: 'TCGplayer' });
+    }
+    if (out.regular == null) {
+      const cm = (card.pricing || {}).cardmarket || {};
+      const p = cm.trend ?? cm.avg ?? cm['trend-holo'] ?? cm['avg-holo'];
+      if (p != null) Object.assign(out, { regular: +p, variant: 'cardmarket', source: 'Cardmarket (EUR)',
+        reverse: cm['trend-holo'] != null ? +cm['trend-holo'] : null });
+    }
+    return out;
+  }
+  function getPrice(cardId) {
+    const hit = priceCache[cardId];
+    if (hit && Date.now() - hit.fetched < PRICE_TTL) return hit;
+    if (!pricePending.has(cardId)) {
+      pricePending.add(cardId);
+      (async () => {
+        let info = null;
+        for (let attempt = 0; attempt < 3 && !info; attempt++) {
+          try {
+            const r = await fetch(TCGDEX + encodeURIComponent(cardId));
+            if (r.ok) info = summarize(await r.json());
+          } catch (e) { /* retry */ }
+          if (!info) await new Promise(res => setTimeout(res, 1000 * (attempt + 1)));
+        }
+        pricePending.delete(cardId);
+        priceCache[cardId] = info ? Object.assign(info, { fetched: Date.now() })
+          : { error: true, regular: null, reverse: null, fetched: Date.now() - PRICE_TTL + 60000 };
+        clearTimeout(priceSaveTimer); priceSaveTimer = setTimeout(() => save('bs.prices', priceCache), 2000);
+      })();
+    }
+    return hit || null;
+  }
+  function priceFor(idx) {
+    const info = getPrice(data.cards[idx][0]);
+    if (!info) return [null, null];
+    if (reverseMode && info.reverse != null) return [info.reverse, info];
+    return [info.regular, info];
+  }
+
+  // ---- sheet ----------------------------------------------------------------
+  let sheetQueue = load('bs.sheetQueue', []);
+  let sheetBusy = false;
+  function setSheetStatus(s) { $('sheet-status').textContent = s; }
+  function queueSheet(job) { if (!settings.sheetUrl) return; sheetQueue.push(job); save('bs.sheetQueue', sheetQueue); }
+  async function postSheet(payload) {
+    payload.token = settings.sheetToken;
+    const body = JSON.stringify(payload);
+    try {
+      const r = await fetch(settings.sheetUrl, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) return true;
+      setSheetStatus('Sheet: ' + (j.error || ('HTTP ' + r.status)));
+      return j.error === 'wrong token' ? 'fatal' : false;
+    } catch (e) {
+      // Some setups block reading the reply; fall back to a send we can't read.
+      try {
+        await fetch(settings.sheetUrl, { method: 'POST', mode: 'no-cors', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body });
+        return true;
+      } catch (e2) { setSheetStatus('Sheet: offline, will retry'); return false; }
+    }
+  }
+  async function pumpSheet() {
+    if (sheetBusy || !settings.sheetUrl) { if (!settings.sheetUrl) setSheetStatus('Sheet: not set up (saved on phone)'); return; }
+    if (!sheetQueue.length) return;
+    sheetBusy = true;
+    // Send the waiting rows in one go; removals in order.
+    const job = sheetQueue[0];
+    let payload, take = 1;
+    if (job.kind === 'append') {
+      while (take < sheetQueue.length && take < 50 && sheetQueue[take].kind === 'append') take++;
+      payload = { action: 'append', rows: sheetQueue.slice(0, take).map(j => j.row) };
+    } else {
+      payload = { action: 'remove', scanIds: [job.scanId] };
+    }
+    const ok = await postSheet(payload);
+    if (ok === true) {
+      sheetQueue.splice(0, take); save('bs.sheetQueue', sheetQueue);
+      setSheetStatus(sheetQueue.length ? `Sheet: sending (${sheetQueue.length})` : 'Sheet: connected');
+    } else if (ok === 'fatal') {
+      setSheetStatus('Sheet: wrong password, check Settings');
+    }
+    sheetBusy = false;
+  }
+  setInterval(pumpSheet, 1500);
+
+  // ---- log ------------------------------------------------------------------
+  const ebayLink = (n, s, num) => 'https://www.ebay.com/sch/i.html?_nkw=' +
+    encodeURIComponent(`${n} ${num} ${s} pokemon`).replace(/%20/g, '+') + '&LH_Sold=1&LH_Complete=1';
+  const tcgLink = (pid, n) => pid ? `https://www.tcgplayer.com/product/${pid}`
+    : `https://www.tcgplayer.com/search/pokemon/product?q=${encodeURIComponent(n)}`;
+  const stamp = () => { const d = new Date(), p = x => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+
+  function logCard(t) {
+    const [id, name, number, si] = data.cards[t.card];
+    const [setName, setTotal] = data.sets[si];
+    const [price, info0] = priceFor(t.card);
+    const info = info0 || {};
+    const variant = reverseMode && info.reverse != null ? 'reverse-holofoil' : (info.variant || '');
+    const status = STATUS[t.state] + (t.forcedKeep ? ' (manual)' : '');
+    const row = {
+      'Scanned at': stamp(), 'Status': status, 'Card': name, 'Set': setName,
+      'Number': setTotal ? `${number}/${setTotal}` : number, 'Rarity': info.rarity || '', 'Variant': variant,
+      'Price (USD)': price != null ? Math.round(price * 100) / 100 : '',
+      'Reverse holo price (USD)': info.reverse != null ? Math.round(info.reverse * 100) / 100 : '',
+      'TCGplayer': tcgLink(info.productId, name), 'eBay sold listings': ebayLink(name, setName, number),
+      'Card ID': id, 'Scan ID': Math.random().toString(16).slice(2, 12),
+    };
+    log.push(row); save('bs.log', log); sessionRows.push(row);
+    queueSheet({ kind: 'append', row: COLUMNS.map(c => row[c]) });
+    t.loggedRow = row;
+    stats.scanned++;
+    if (status.startsWith('Keep')) { stats.kept++; stats.value += price || 0; chime('keep'); }
+  }
+  function removeRow(row) {
+    log = log.filter(r => r !== row && r['Scan ID'] !== row['Scan ID']); save('bs.log', log);
+    sessionRows = sessionRows.filter(r => r !== row);
+    queueSheet({ kind: 'remove', scanId: row['Scan ID'] });
+    stats.scanned--;
+    if (row.Status.startsWith('Keep')) { stats.kept--; stats.value -= row['Price (USD)'] || 0; }
+  }
+  function undo() {
+    const row = sessionRows[sessionRows.length - 1];
+    if (!row) return toast('Nothing to undo');
+    removeRow(row);
+    tracks.forEach(t => { if (t.loggedRow === row) { t.forcedKeep = false; t.state = 'undone'; } });
+    chime('undo');
+    toast(`Removed ${row.Card} (${row.Status})`);
+  }
+  function forceKeep() {
+    let n = 0;
+    tracks.forEach(t => { if (t.card != null && t.state !== 'keep' && t.state !== 'undone') { t.forcedKeep = true; n++; } });
+    toast(n ? `Keeping ${n} card(s)` : 'No identified cards to keep');
+  }
+
+  // ---- recognition ------------------------------------------------------------
+  function identify(warped) {
+    let best = null;
+    for (const flip of [false, true]) {
+      let img = warped;
+      if (flip) { img = new cv.Mat(); cv.rotate(warped, img, cv.ROTATE_180); }
+      const d = Vision.distances(Vision.fingerprint(cv, img), data.inner, data.art);
+      if (flip) img.delete();
+      let bi = 0; for (let i = 1; i < d.length; i++) if (d[i] < d[bi]) bi = i;
+      if (!best || d[bi] < best.score) best = { idx: bi, score: d[bi], d };
+    }
+    if (best.score > MATCH_MAX) return { idx: null, cands: [] };
+    const cands = [];
+    for (let i = 0; i < best.d.length; i++) if (best.d[i] <= best.score + REPRINT_MARGIN) cands.push(i);
+    cands.sort((a, b) => best.d[a] - best.d[b]);
+    return { idx: best.idx, cands: cands.slice(0, 6) };
+  }
+
+  function decide(t) {
+    const prices = t.cands.map(priceFor);
+    if (prices.some(([, info]) => info == null)) return 'pricing';
+    const known = prices.map(([p]) => p).filter(p => p != null);
+    if (!known.length) return 'noprice';
+    const flags = new Set(known.map(p => p >= settings.threshold));
+    if (flags.size > 1) return 'check';
+    return flags.has(true) ? 'keep' : 'bulk';
+  }
+
+  const center = q => [q.reduce((s, p) => s + p[0], 0) / 4, q.reduce((s, p) => s + p[1], 0) / 4];
+
+  function updateTracks(quads, getFull, w, h, now) {
+    const diag = Math.hypot(w, h);
+    let unmatched = quads.map((q, i) => i);
+    for (const t of tracks) {
+      if (!unmatched.length) break;
+      const c = center(t.quad);
+      let bk = -1, bd = Infinity;
+      unmatched.forEach((qi, k) => { const qc = center(quads[qi]); const d = Math.hypot(qc[0] - c[0], qc[1] - c[1]); if (d < bd) { bd = d; bk = k; } });
+      if (bd < 0.12 * diag) { t.quad = quads[unmatched[bk]]; unmatched.splice(bk, 1); t.lastSeen = now; t.seenNow = true; }
+    }
+    for (const qi of unmatched) {
+      tracks.push({ id: nextTrackId++, quad: quads[qi], lastSeen: now, votes: [], card: null, cands: [],
+        state: 'looking', loggedRow: null, forcedKeep: false, seenNow: true, sightings: 0, misses: 0 });
+    }
+    tracks = tracks.filter(t => now - t.lastSeen < TRACK_TIMEOUT);
+
+    for (const t of tracks) {
+      if (!t.seenNow) continue;
+      t.seenNow = false;
+      if (t.card != null && ++t.sightings % 5 === 0 && t.state !== 'undone') {
+        // Every few looks, make sure it's still the same card (a quick swap keeps the same spot).
+        const warped = Vision.warpCard(cv, getFull(), t.quad);
+        const r = identify(warped); warped.delete();
+        if (r.idx != null && !t.cands.includes(r.idx) && !r.cands.includes(t.card)) t.misses++;
+        else if (r.idx != null) t.misses = 0;
+        if (t.misses >= 2) Object.assign(t, { votes: [], card: null, cands: [], state: 'looking', loggedRow: null,
+          forcedKeep: false, misses: 0, id: nextTrackId++ });
+      }
+      if (t.card == null) {
+        const warped = Vision.warpCard(cv, getFull(), t.quad);
+        const r = identify(warped); warped.delete();
+        t.votes.push(r.idx); if (t.votes.length > 6) t.votes.shift();
+        if (r.idx != null) getPrice(data.cards[r.idx][0]);
+        const counts = {};
+        t.votes.forEach(v => { if (v != null) counts[v] = (counts[v] || 0) + 1; });
+        const top = Object.entries(counts).sort((a, b) => b[1] - a[1])[0];
+        if (top && top[1] >= VOTES_NEEDED) {
+          t.card = +top[0];
+          t.cands = r.cands.includes(t.card) ? r.cands : [t.card];
+        }
+        if (t.card == null) { t.state = (t.votes.length === 6 && !top) ? 'unknown' : 'looking'; continue; }
+      }
+      if (t.state === 'undone') continue;
+      const prev = t.state;
+      t.state = t.forcedKeep ? 'keep' : decide(t);
+      if (STATUS[t.state]) {
+        if (!t.loggedRow) logCard(t);
+        else if (t.forcedKeep && !t.loggedRow.Status.startsWith('Keep')) { removeRow(t.loggedRow); logCard(t); }
+      }
+      if (t.state === 'bulk' && prev !== 'bulk') chime('bulk');
+    }
+  }
+
+  // ---- camera loop --------------------------------------------------------------
+  const video = $('video'), view = $('view'), vctx = view.getContext('2d');
+  const full = document.createElement('canvas'), fctx = full.getContext('2d', { willReadFrequently: true });
+  const small = document.createElement('canvas'), sctx = small.getContext('2d', { willReadFrequently: true });
+  let busy = false;
+
+  function process() {
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh) return;
+    if (full.width !== vw || full.height !== vh) { full.width = vw; full.height = vh; }
+    fctx.drawImage(video, 0, 0, vw, vh);
+    const scale = Math.min(1, DETECT_MAX_SIDE / Math.max(vw, vh));
+    const sw = Math.round(vw * scale), sh = Math.round(vh * scale);
+    if (small.width !== sw || small.height !== sh) { small.width = sw; small.height = sh; }
+    sctx.drawImage(full, 0, 0, sw, sh);
+    const smat = cv.matFromImageData(sctx.getImageData(0, 0, sw, sh));
+    const quads = Vision.findCards(cv, smat).map(q => q.map(p => [p[0] / scale, p[1] / scale]));
+    smat.delete();
+    let fmat = null;
+    const getFull = () => fmat || (fmat = cv.matFromImageData(fctx.getImageData(0, 0, vw, vh)));
+    updateTracks(quads, getFull, vw, vh, performance.now());
+    if (fmat) fmat.delete();
+  }
+
+  function draw() {
+    const dpr = window.devicePixelRatio || 1;
+    const W = Math.round(view.clientWidth * dpr), H = Math.round(view.clientHeight * dpr);
+    if (view.width !== W || view.height !== H) { view.width = W; view.height = H; }
+    vctx.fillStyle = '#000'; vctx.fillRect(0, 0, W, H);
+    const vw = full.width, vh = full.height;
+    if (!vw) return;
+    const s = Math.min(W / vw, H / vh), ox = (W - vw * s) / 2, oy = (H - vh * s) / 2;
+    vctx.drawImage(full, ox, oy, vw * s, vh * s);
+    const P = p => [ox + p[0] * s, oy + p[1] * s];
+    const base = Math.max(13, Math.min(W, H) / 26);
+
+    for (const t of tracks) {
+      if (t.state === 'undone') continue;
+      const color = COLORS[t.state] || '#aaa';
+      const pts = t.quad.map(P);
+      const strong = t.state === 'keep' || t.state === 'bulk';
+      vctx.beginPath(); pts.forEach((p, i) => i ? vctx.lineTo(p[0], p[1]) : vctx.moveTo(p[0], p[1])); vctx.closePath();
+      if (strong) { vctx.globalAlpha = 0.2; vctx.fillStyle = color; vctx.fill(); vctx.globalAlpha = 1; }
+      vctx.lineWidth = strong ? base * 0.45 : base * 0.2; vctx.strokeStyle = color; vctx.stroke();
+
+      const lines = [];
+      if (t.card != null) {
+        const [, name, number, si] = data.cards[t.card];
+        const [price, info] = priceFor(t.card);
+        lines.push([name, 1.0, true]);
+        lines.push([`${data.sets[si][0]} ${number}`, 0.75, false]);
+        if (price != null) {
+          let big = '$' + price.toFixed(2);
+          if (info && String(info.source).startsWith('Cardmarket')) big += ' (EU)';
+          lines.push([big, 1.6, true]);
+          if (!reverseMode && info && info.reverse != null) lines.push([`reverse holo $${info.reverse.toFixed(2)}`, 0.7, false]);
+        } else lines.push([t.state === 'pricing' ? 'getting price…' : 'no price found', 0.85, false]);
+        if (t.state === 'check') lines.push(['CHECK: reprints differ', 0.8, true]);
+        else if (t.state === 'bulk' && !reverseMode && info && (info.reverse || 0) >= settings.threshold)
+          lines.push(['KEEP if reverse holo (tap Keep)', 0.8, true]);
+      } else if (t.state === 'unknown') {
+        lines.push(["Can't identify", 1.0, true]); lines.push(['straighten / less glare', 0.8, false]);
+      } else lines.push(['…', 1.0, true]);
+
+      // Label sits on the card itself, sized to it, so neighbours never overlap.
+      const cx = pts.reduce((a, p) => a + p[0], 0) / 4, cy = pts.reduce((a, p) => a + p[1], 0) / 4;
+      const cardW = Math.min(Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]),
+                             Math.hypot(pts[2][0] - pts[3][0], pts[2][1] - pts[3][1]));
+      const maxW = Math.max(cardW * 1.05, base * 6);
+      const unit = Math.max(base * 0.55, Math.min(base * 1.1, cardW / 8));
+      const fit = (txt, px, bold) => {
+        vctx.font = `${bold ? 700 : 400} ${px}px -apple-system, sans-serif`;
+        if (vctx.measureText(txt).width <= maxW - unit * 0.6) return txt;
+        let t2 = txt; while (t2.length > 1 && vctx.measureText(t2 + '…').width > maxW - unit * 0.6) t2 = t2.slice(0, -1);
+        return t2 + '…';
+      };
+      // Price first and biggest.
+      const order = lines.length >= 3 && t.card != null ? [lines[2], lines[0], lines[1], ...lines.slice(3)] : lines;
+      const rows = order.map(([txt, sz, bold]) => { const px = unit * sz; return [fit(txt, px, bold), px, bold]; });
+      const pad = unit * 0.35;
+      let bw = 0, bh = pad;
+      rows.forEach(([txt, px, bold]) => { vctx.font = `${bold ? 700 : 400} ${px}px -apple-system, sans-serif`;
+        bw = Math.max(bw, vctx.measureText(txt).width); bh += px * 1.2; });
+      bw += pad * 2; bh += pad * 0.5;
+      const hudH = ($('hud').offsetHeight || 40) * dpr;
+      const x = Math.max(2, Math.min(cx - bw / 2, W - bw - 2));
+      const y = Math.max(hudH + 2, Math.min(cy - bh / 2, H - bh - 2));
+      vctx.fillStyle = 'rgba(15,15,15,0.85)'; vctx.fillRect(x, y, bw, bh);
+      vctx.lineWidth = Math.max(2, unit * 0.12); vctx.strokeStyle = color; vctx.strokeRect(x, y, bw, bh);
+      let ty = y + pad;
+      vctx.textBaseline = 'top'; vctx.textAlign = 'center';
+      rows.forEach(([txt, px, bold], i) => {
+        vctx.font = `${bold ? 700 : 400} ${px}px -apple-system, sans-serif`;
+        vctx.fillStyle = i === 0 && strong ? color : '#fff';
+        vctx.fillText(txt, x + bw / 2, ty); ty += px * 1.2;
+      });
+      vctx.textAlign = 'left';
+    }
+  }
+
+  function updateHud() {
+    $('stats').textContent = `${reverseMode ? 'REVERSE HOLO MODE · ' : ''}Scanned ${stats.scanned} · Keepers ${stats.kept} ($${stats.value.toFixed(2)})`;
+    $('cutoff-label').textContent = '$' + settings.threshold.toFixed(2);
+  }
+
+  function loop() {
+    if (cv && data && !busy && video.readyState >= 2) {
+      busy = true;
+      try { process(); } catch (e) { console.error(e); }
+      busy = false;
+    }
+    draw(); updateHud();
+    requestAnimationFrame(loop);
+  }
+
+  // ---- startup ------------------------------------------------------------------
+  async function loadData() {
+    const [meta, inner, art] = await Promise.all([
+      fetch('data/meta.json').then(r => r.json()),
+      fetch('data/inner.bin').then(r => r.arrayBuffer()),
+      fetch('data/art.bin').then(r => r.arrayBuffer()),
+    ]);
+    data = { cards: meta.cards, sets: meta.sets, built: meta.built, inner: new Uint8Array(inner), art: new Uint8Array(art) };
+    checkReady();
+  }
+  window.cvScriptLoaded = () => {
+    const c = window.cv;
+    const set = m => { cv = m; checkReady(); };
+    if (c instanceof Promise) c.then(set);
+    else if (c && c.Mat) set(c);
+    else if (c) c.onRuntimeInitialized = () => set(c);
+  };
+  function checkReady() {
+    const s = $('load-status');
+    if (data && cv) { s.textContent = `Ready: ${data.cards.length.toLocaleString()} cards in the library.`; $('btn-start').disabled = false; }
+    else s.textContent = !data ? 'Loading card library…' : 'Loading card scanner (first time takes a moment)…';
+  }
+
+  async function start() {
+    try {
+      audio = new (window.AudioContext || window.webkitAudioContext)();
+      audio.resume();
+    } catch (e) { /* no sound */ }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+      video.srcObject = stream; await video.play();
+    } catch (e) {
+      $('load-status').textContent = 'Camera not available: ' + e.message + '. Allow camera access for this site in Safari (aA button → Website Settings → Camera).';
+      return;
+    }
+    try { if (navigator.wakeLock) await navigator.wakeLock.request('screen'); } catch (e) { /* optional */ }
+    $('start').classList.add('hidden');
+    if (!settings.sheetUrl) setSheetStatus('Sheet: not set up (saved on phone)');
+    toast(`Card library: ${data.cards.length.toLocaleString()} cards (built ${data.built})`, 3000);
+  }
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible' && navigator.wakeLock && video.srcObject) {
+      try { await navigator.wakeLock.request('screen'); } catch (e) { /* optional */ }
+    }
+  });
+
+  // ---- settings & buttons ---------------------------------------------------
+  function openSettings() {
+    $('set-threshold').value = settings.threshold;
+    $('set-sheet-url').value = settings.sheetUrl;
+    $('set-sheet-token').value = settings.sheetToken;
+    $('set-sound').checked = settings.sound;
+    $('set-bulk-sound').checked = settings.bulkSound;
+    $('log-count').textContent = `${log.length.toLocaleString()} cards saved on this phone` +
+      (sheetQueue.length ? `, ${sheetQueue.length} waiting to send to the sheet.` : '.');
+    $('settings').classList.remove('hidden');
+  }
+  function closeSettings() {
+    const th = parseFloat($('set-threshold').value);
+    if (!isNaN(th) && th >= 0) settings.threshold = th;
+    const url = $('set-sheet-url').value.trim();
+    if (url !== settings.sheetUrl) { settings.sheetUrl = url; setSheetStatus(url ? 'Sheet: connecting' : 'Sheet: not set up (saved on phone)'); }
+    settings.sheetToken = $('set-sheet-token').value.trim();
+    settings.sound = $('set-sound').checked;
+    settings.bulkSound = $('set-bulk-sound').checked;
+    save('bs.settings', settings);
+    $('settings').classList.add('hidden');
+  }
+  function downloadCsv() {
+    const esc = v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const csv = [COLUMNS.join(',')].concat(log.map(r => COLUMNS.map(c => esc(r[c])).join(','))).join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `bulk-sorter-log-${stamp().slice(0, 10)}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+  }
+  function clearLog() {
+    if (!confirm(`Delete all ${log.length} cards saved on this phone? Your Google Sheet is not affected.`)) return;
+    log = []; sessionRows = []; save('bs.log', log);
+    $('log-count').textContent = '0 cards saved on this phone.';
+  }
+
+  $('btn-start').onclick = start;
+  $('btn-undo').onclick = undo;
+  $('btn-keep').onclick = forceKeep;
+  $('btn-reverse').onclick = () => {
+    reverseMode = !reverseMode; $('btn-reverse').classList.toggle('on', reverseMode);
+    toast(reverseMode ? 'Reverse holo mode ON: using reverse holo prices' : 'Reverse holo mode OFF');
+  };
+  $('btn-minus').onclick = () => { settings.threshold = Math.max(0, Math.round((settings.threshold - 0.25) * 100) / 100); save('bs.settings', settings); };
+  $('btn-plus').onclick = () => { settings.threshold = Math.round((settings.threshold + 0.25) * 100) / 100; save('bs.settings', settings); };
+  $('btn-settings').onclick = openSettings;
+  $('btn-close-settings').onclick = closeSettings;
+  $('btn-download').onclick = downloadCsv;
+  $('btn-clear').onclick = clearLog;
+
+  loadData().catch(e => { $('load-status').textContent = 'Could not load the card library: ' + e.message; });
+  if (window.cv) window.cvScriptLoaded();
+  requestAnimationFrame(loop);
+})();
