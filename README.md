@@ -7,7 +7,7 @@ A web page that turns your iPhone's camera into a Pokémon bulk sorter. Point th
 - **Yellow**: check it yourself. Either reprints of this card have different prices, or no price was found.
 - **Orange**: it couldn't recognise the card. Straighten it or cut the glare.
 
-Every card you scan is saved on the phone and, once connected, to your Google Sheet:
+Every card you scan is also saved on the phone (Settings → Download log), and can later go to a Google Sheet (optional):
 - an **All Scans** tab with every card
 - a **Keepers** tab with only the cards worth selling
 
@@ -15,8 +15,10 @@ Every card you scan is saved on the phone and, once connected, to your Google Sh
 
 1. Open the page in **Safari** on your iPhone and tap **Start camera**. Allow camera access.
 2. Optional: tap **Share → Add to Home Screen** so it opens like an app.
-3. Hold or mount the phone about 30 cm (a foot) above the cards, pointing straight down. Use a plain, dark-coloured mat that isn't pure black, and soft light so holos don't glare.
-4. Slide cards in one at a time, or lay out a 2 × 2 grid with a small gap between cards.
+3. **Handheld, any table:** hold the phone over one card so the card roughly fills the white corner guides. A big banner at the bottom says **KEEP $1.39** (green), **BULK $0.10** (red) or **CHECK** (yellow). Swap in the next card, and the banner updates within a second or two.
+4. **With a stand and a dark mat (optional):** you can also lay out a 2 × 2 grid with a small gap between cards. Each card gets its own box.
+
+Soft light helps; avoid glare on holos.
 
 **Buttons**
 

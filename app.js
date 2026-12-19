@@ -113,7 +113,7 @@
   // ---- sheet ----------------------------------------------------------------
   let sheetQueue = load('bs.sheetQueue', []);
   let sheetBusy = false;
-  function setSheetStatus(s) { $('sheet-status').textContent = s; }
+  function setSheetStatus(s) { $('sheet-status').textContent = settings.sheetUrl ? s : ''; }
   function queueSheet(job) { if (!settings.sheetUrl) return; sheetQueue.push(job); save('bs.sheetQueue', sheetQueue); }
   async function postSheet(payload) {
     payload.token = settings.sheetToken;
@@ -207,7 +207,29 @@
   }
 
   // ---- recognition ------------------------------------------------------------
-  function identify(warped) {
+  // The guide box: a card-shaped target in the middle of the picture. A card held
+  // roughly inside it is recognised even when its edges can't be found
+  // (light table, no stand, busy background).
+  function guideQuad(vw, vh, f = 1, dx = 0, dy = 0) {
+    const ratio = 63 / 88;
+    const h = Math.min(vh * 0.72, (vw * 0.80) / ratio) * f, w = h * ratio;
+    const cx = vw / 2 + dx * w, cy = vh / 2 + dy * h;
+    return [[cx - w / 2, cy - h / 2], [cx + w / 2, cy - h / 2], [cx + w / 2, cy + h / 2], [cx - w / 2, cy + h / 2]];
+  }
+  const GUIDE_TRIES = [[1, 0, 0], [0.9, 0, 0], [1.1, 0, 0], [0.82, 0, 0]];
+  function identifyGuide(fullMat, vw, vh) {
+    let best = { idx: null, cands: [], score: 1e9 };
+    for (const [f, dx, dy] of GUIDE_TRIES) {
+      const w = Vision.warpCard(cv, fullMat, guideQuad(vw, vh, f, dx, dy));
+      const r = identify(w, true); w.delete();
+      if (r.score < best.score) best = r;
+      if (best.score < 110) break; // clearly matched, stop early
+    }
+    if (best.score > MATCH_MAX) return { idx: null, cands: [], score: best.score };
+    return best;
+  }
+
+  function identify(warped, raw) {
     let best = null;
     for (const flip of [false, true]) {
       let img = warped;
@@ -217,11 +239,11 @@
       let bi = 0; for (let i = 1; i < d.length; i++) if (d[i] < d[bi]) bi = i;
       if (!best || d[bi] < best.score) best = { idx: bi, score: d[bi], d };
     }
-    if (best.score > MATCH_MAX) return { idx: null, cands: [] };
+    if (best.score > MATCH_MAX && !raw) return { idx: null, cands: [], score: best.score };
     const cands = [];
     for (let i = 0; i < best.d.length; i++) if (best.d[i] <= best.score + REPRINT_MARGIN) cands.push(i);
     cands.sort((a, b) => best.d[a] - best.d[b]);
-    return { idx: best.idx, cands: cands.slice(0, 6) };
+    return { idx: best.idx, cands: cands.slice(0, 6), score: best.score };
   }
 
   function decide(t) {
@@ -236,7 +258,14 @@
 
   const center = q => [q.reduce((s, p) => s + p[0], 0) / 4, q.reduce((s, p) => s + p[1], 0) / 4];
 
-  function updateTracks(quads, getFull, w, h, now) {
+  function look(t, getFull, w, h) {
+    if (t.isGuide) return identifyGuide(getFull(), w, h);
+    const warped = Vision.warpCard(cv, getFull(), t.quad);
+    const r = identify(warped); warped.delete();
+    return r;
+  }
+
+  function updateTracks(quads, getFull, w, h, now, guideOnly) {
     const diag = Math.hypot(w, h);
     let unmatched = quads.map((q, i) => i);
     for (const t of tracks) {
@@ -247,6 +276,7 @@
       if (bd < 0.12 * diag) { t.quad = quads[unmatched[bk]]; unmatched.splice(bk, 1); t.lastSeen = now; t.seenNow = true; }
     }
     for (const qi of unmatched) {
+      if (guideOnly === quads[qi] && tracks.some(t => t.isGuide)) continue;
       tracks.push({ id: nextTrackId++, quad: quads[qi], lastSeen: now, votes: [], card: null, cands: [],
         state: 'looking', loggedRow: null, forcedKeep: false, seenNow: true, sightings: 0, misses: 0 });
     }
@@ -255,18 +285,18 @@
     for (const t of tracks) {
       if (!t.seenNow) continue;
       t.seenNow = false;
-      if (t.card != null && ++t.sightings % 5 === 0 && t.state !== 'undone') {
+      t.isGuide = t.quad === guideOnly;
+      if (t.card != null && ++t.sightings % (t.isGuide ? 2 : 5) === 0 && t.state !== 'undone') {
         // Every few looks, make sure it's still the same card (a quick swap keeps the same spot).
-        const warped = Vision.warpCard(cv, getFull(), t.quad);
-        const r = identify(warped); warped.delete();
+        const r = look(t, getFull, w, h);
         if (r.idx != null && !t.cands.includes(r.idx) && !r.cands.includes(t.card)) t.misses++;
+        else if (r.idx == null && t.isGuide) t.misses++; // card taken out of the guide
         else if (r.idx != null) t.misses = 0;
         if (t.misses >= 2) Object.assign(t, { votes: [], card: null, cands: [], state: 'looking', loggedRow: null,
           forcedKeep: false, misses: 0, id: nextTrackId++ });
       }
       if (t.card == null) {
-        const warped = Vision.warpCard(cv, getFull(), t.quad);
-        const r = identify(warped); warped.delete();
+        const r = look(t, getFull, w, h);
         t.votes.push(r.idx); if (t.votes.length > 6) t.votes.shift();
         if (r.idx != null) getPrice(data.cards[r.idx][0]);
         const counts = {};
@@ -307,9 +337,13 @@
     const smat = cv.matFromImageData(sctx.getImageData(0, 0, sw, sh));
     const quads = Vision.findCards(cv, smat).map(q => q.map(p => [p[0] / scale, p[1] / scale]));
     smat.delete();
+    const g = guideQuad(vw, vh);
+    const inGuide = q => { const c = center(q); return c[0] > g[0][0] && c[0] < g[1][0] && c[1] > g[0][1] && c[1] < g[2][1]; };
+    let guideOnly = null;
+    if (!quads.some(inGuide)) { guideOnly = g; quads.push(g); }
     let fmat = null;
     const getFull = () => fmat || (fmat = cv.matFromImageData(fctx.getImageData(0, 0, vw, vh)));
-    updateTracks(quads, getFull, vw, vh, performance.now());
+    updateTracks(quads, getFull, vw, vh, performance.now(), guideOnly);
     if (fmat) fmat.delete();
   }
 
@@ -325,8 +359,21 @@
     const P = p => [ox + p[0] * s, oy + p[1] * s];
     const base = Math.max(13, Math.min(W, H) / 26);
 
+    // Card guide: corner brackets in the middle of the picture.
+    const gq = guideQuad(vw, vh).map(P);
+    const arm = (gq[1][0] - gq[0][0]) * 0.18;
+    vctx.strokeStyle = 'rgba(255,255,255,0.85)'; vctx.lineWidth = Math.max(3, base * 0.18); vctx.lineCap = 'round';
+    [[0, 1, 3], [1, 0, 2], [2, 3, 1], [3, 2, 0]].forEach(([a, b, c]) => {
+      const [x, y] = gq[a];
+      const ux = Math.sign(gq[b][0] - x), vy = Math.sign(gq[c][1] - y);
+      vctx.beginPath(); vctx.moveTo(x + ux * arm, y); vctx.lineTo(x, y); vctx.lineTo(x, y + vy * arm); vctx.stroke();
+    });
+
+    let main = null; // the card to show in the big banner
     for (const t of tracks) {
       if (t.state === 'undone') continue;
+      if (t.isGuide && t.card == null) continue; // nothing recognised in the guide yet
+      if (STATUS[t.state] && (!main || t.isGuide)) main = t;
       const color = COLORS[t.state] || '#aaa';
       const pts = t.quad.map(P);
       const strong = t.state === 'keep' || t.state === 'bulk';
@@ -387,10 +434,38 @@
       });
       vctx.textAlign = 'left';
     }
+    drawBanner(main, W, H, base, dpr);
+  }
+
+  // Big result strip above the buttons, readable at arm's length.
+  function drawBanner(t, W, H, base, dpr) {
+    const bar = $('controls').offsetHeight * dpr || 80;
+    const bh = base * 3.4, y = H - bar - bh;
+    if (!t) {
+      vctx.fillStyle = 'rgba(0,0,0,0.55)'; vctx.fillRect(0, y, W, bh);
+      vctx.fillStyle = '#ddd'; vctx.textAlign = 'center'; vctx.textBaseline = 'middle';
+      vctx.font = `600 ${base * 1.0}px -apple-system, sans-serif`;
+      vctx.fillText('Fit a card inside the corners', W / 2, y + bh / 2);
+      vctx.textAlign = 'left';
+      return;
+    }
+    const [price] = priceFor(t.card);
+    const name = data.cards[t.card][1];
+    const word = { keep: 'KEEP', bulk: 'BULK', check: 'CHECK', noprice: 'NO PRICE' }[t.state];
+    vctx.fillStyle = COLORS[t.state]; vctx.fillRect(0, y, W, bh);
+    vctx.fillStyle = t.state === 'check' || t.state === 'noprice' ? '#111' : '#fff';
+    vctx.textBaseline = 'middle'; vctx.textAlign = 'left';
+    vctx.font = `800 ${base * 1.9}px -apple-system, sans-serif`;
+    const left = `${word}${price != null ? '  $' + price.toFixed(2) : ''}`;
+    vctx.fillText(left, base * 0.7, y + bh * 0.38);
+    vctx.font = `600 ${base * 0.9}px -apple-system, sans-serif`;
+    let sub = name;
+    if (t.state === 'check') sub += ': reprints have different prices';
+    vctx.fillText(sub, base * 0.75, y + bh * 0.78);
   }
 
   function updateHud() {
-    $('stats').textContent = `${reverseMode ? 'REVERSE HOLO MODE · ' : ''}Scanned ${stats.scanned} · Keepers ${stats.kept} ($${stats.value.toFixed(2)})`;
+    $('stats').textContent = `${reverseMode ? 'REVERSE HOLO MODE · ' : ''}Cards ${stats.scanned} · Keepers ${stats.kept} ($${stats.value.toFixed(2)})`;
     $('cutoff-label').textContent = '$' + settings.threshold.toFixed(2);
   }
 
