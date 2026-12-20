@@ -158,7 +158,19 @@
                                  c.area / k.area > 0.6 && c.area / k.area < 1.6);
       if (!dup) kept.push({ quad: c.quad, area: c.area, cx, cy });
     }
-    return kept.map(k => k.quad);
+    // Drop a block of several touching cards that happens to have a card's shape
+    // (e.g. a 2 x 2 group): it contains the centres of two or more smaller cards.
+    const inside = (pt, q) => {
+      let sign = 0;
+      for (let i = 0; i < 4; i++) {
+        const [x1, y1] = q[i], [x2, y2] = q[(i + 1) % 4];
+        const cr = (x2 - x1) * (pt[1] - y1) - (y2 - y1) * (pt[0] - x1);
+        if (cr !== 0) { if (sign && Math.sign(cr) !== sign) return false; sign = Math.sign(cr); }
+      }
+      return true;
+    };
+    return kept.filter(k => kept.filter(o => o !== k && o.area * 1.4 < k.area && inside([o.cx, o.cy], k.quad)).length < 2)
+      .map(k => k.quad);
   }
 
   function warpCard(cv, rgba, quad) {

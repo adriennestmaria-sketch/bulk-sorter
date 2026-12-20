@@ -27,11 +27,14 @@
   const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Phone storage is full: download and clear the log'); } };
 
-  const settings = Object.assign({ singleMin: 1.0, inventoryMin: 0.10, bundlePct: 30,
+  const settings = Object.assign({ mode: 'single', singleMin: 1.0, inventoryMin: 0.10, bundlePct: 30,
     sheetUrl: '', sheetToken: '', sound: true, bulkSound: false }, load('bs.settings', {}));
   delete settings.threshold; // replaced by the group cutoffs
   let cv = null, data = null, reverseMode = false;
   let tracks = [], nextTrackId = 1;
+  let ghosts = []; // cards that just left view (a hand reaching in): don't log them twice
+  const GHOST_MS = 30000, ID_BUDGET = 8; // identifications per frame, so 25 cards don't stall the camera
+  const isGrid = () => settings.mode === 'grid';
   let log = load('bs.log', []);              // every logged card (rows as objects)
   let sessionRows = [];                       // this session's rows, newest last (for undo)
   let stats = { scanned: 0, single: 0, inventory: 0, bundle: 0, bulk: 0, value: 0 };
@@ -246,7 +249,7 @@
     stats.scanned++;
     if (stats[t.state] != null) stats[t.state]++;
     if (t.state === 'single' || t.state === 'inventory') stats.value += price || 0;
-    chime(t.state);
+    if (!isGrid() || t.state === 'single') chime(t.state);
   }
   function removeRow(row) {
     log = log.filter(r => r !== row && r['Scan ID'] !== row['Scan ID']); save('bs.log', log);
@@ -351,15 +354,24 @@
       tracks.push({ id: nextTrackId++, quad: quads[qi], lastSeen: now, votes: [], card: null, cands: [],
         state: 'looking', loggedRow: null, forcedKeep: false, seenNow: true, sightings: 0, misses: 0 });
     }
-    tracks = tracks.filter(t => now - t.lastSeen < TRACK_TIMEOUT);
+    tracks = tracks.filter(t => {
+      if (now - t.lastSeen < TRACK_TIMEOUT) return true;
+      if (t.card != null && t.loggedRow) ghosts.push({ card: t.card, c: center(t.quad), row: t.loggedRow, time: now });
+      return false;
+    });
+    ghosts = ghosts.filter(g => now - g.time < GHOST_MS);
 
-    for (const t of tracks) {
+    // Cards still waiting to be identified go first; each frame does only so much work.
+    let budget = ID_BUDGET;
+    const order = tracks.slice().sort((a, b) => (a.card == null ? 0 : 1) - (b.card == null ? 0 : 1));
+    for (const t of order) {
       if (!t.seenNow) continue;
       t.seenNow = false;
+      if (budget <= 0 && (t.card == null || t.sightings % 5 === 4)) continue;
       t.isGuide = t.quad === guideOnly;
       if (t.card != null && ++t.sightings % (t.isGuide ? 2 : 5) === 0 && t.state !== 'undone') {
         // Every few looks, make sure it's still the same card (a quick swap keeps the same spot).
-        const r = look(t, getFull, w, h);
+        const r = look(t, getFull, w, h); budget--;
         if (r.idx != null && !t.cands.includes(r.idx) && !r.cands.includes(t.card)) t.misses++;
         else if (r.idx == null && t.isGuide) t.misses++; // card taken out of the guide
         else if (r.idx != null) t.misses = 0;
@@ -367,7 +379,7 @@
           forcedKeep: false, misses: 0, id: nextTrackId++ });
       }
       if (t.card == null) {
-        const r = look(t, getFull, w, h);
+        const r = look(t, getFull, w, h); budget--;
         t.votes.push(r.idx); if (t.votes.length > 6) t.votes.shift();
         if (r.idx != null) getPrice(data.cards[r.idx][0]);
         const counts = {};
@@ -376,6 +388,10 @@
         if (top && top[1] >= VOTES_NEEDED) {
           t.card = +top[0];
           t.cands = r.cands.includes(t.card) ? r.cands : [t.card];
+          // Same card back in the same spot after a hand passed over it: it's already logged.
+          const c = center(t.quad), diag = Math.hypot(w, h);
+          const gi = ghosts.findIndex(g => g.card === t.card && Math.hypot(g.c[0] - c[0], g.c[1] - c[1]) < 0.08 * diag);
+          if (gi >= 0) { t.loggedRow = ghosts[gi].row; ghosts.splice(gi, 1); }
         }
         if (t.card == null) { t.state = (t.votes.length === 6 && !top) ? 'unknown' : 'looking'; continue; }
       }
@@ -386,7 +402,7 @@
         if (!t.loggedRow) logCard(t);
         else if (t.forcedKeep && !rowGroup(t.loggedRow).startsWith('Single')) { removeRow(t.loggedRow); logCard(t); }
       }
-      if (t.state === 'bulk' && prev !== 'bulk') chime('bulk');
+      if (t.state === 'bulk' && prev !== 'bulk' && !isGrid()) chime('bulk');
     }
   }
 
@@ -411,7 +427,7 @@
     const g = guideQuad(vw, vh);
     const inGuide = q => { const c = center(q); return c[0] > g[0][0] && c[0] < g[1][0] && c[1] > g[0][1] && c[1] < g[2][1]; };
     let guideOnly = null;
-    if (!quads.some(inGuide)) { guideOnly = g; quads.push(g); }
+    if (!isGrid() && !quads.some(inGuide)) { guideOnly = g; quads.push(g); }
     let fmat = null;
     const getFull = () => fmat || (fmat = cv.matFromImageData(fctx.getImageData(0, 0, vw, vh)));
     updateTracks(quads, getFull, vw, vh, performance.now(), guideOnly);
@@ -430,6 +446,7 @@
     const P = p => [ox + p[0] * s, oy + p[1] * s];
     const base = Math.max(13, Math.min(W, H) / 26);
 
+    if (isGrid()) { drawGrid(P, W, H, base, dpr); return; }
     // Card guide: corner brackets in the middle of the picture.
     const gq = guideQuad(vw, vh).map(P);
     const arm = (gq[1][0] - gq[0][0]) * 0.18;
@@ -510,6 +527,42 @@
     drawBanner(main, W, H, base, dpr);
   }
 
+  // Overhead grid: only the cards worth setting aside light up.
+  function drawGrid(P, W, H, base, dpr) {
+    let aside = 0, read = 0;
+    for (const t of tracks) {
+      if (t.state === 'undone') continue;
+      const pts = t.quad.map(P);
+      const path = () => { vctx.beginPath(); pts.forEach((p, i) => i ? vctx.lineTo(p[0], p[1]) : vctx.moveTo(p[0], p[1])); vctx.closePath(); };
+      const cardW = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
+      if (t.card != null) read++;
+      if (t.state === 'single') {
+        aside++;
+        path(); vctx.globalAlpha = 0.28; vctx.fillStyle = COLORS.single; vctx.fill(); vctx.globalAlpha = 1;
+        vctx.lineWidth = Math.max(4, cardW * 0.07); vctx.strokeStyle = COLORS.single; vctx.stroke();
+        const [price] = priceFor(t.card);
+        const cx = pts.reduce((a, p) => a + p[0], 0) / 4, cy = pts.reduce((a, p) => a + p[1], 0) / 4;
+        const px = Math.max(12, cardW / 4.2);
+        const txt = price != null ? '$' + price.toFixed(2) : '★';
+        vctx.font = `800 ${px}px -apple-system, sans-serif`;
+        const tw = vctx.measureText(txt).width + px * 0.6;
+        vctx.fillStyle = 'rgba(10,60,10,0.9)'; vctx.fillRect(cx - tw / 2, cy - px * 0.75, tw, px * 1.5);
+        vctx.fillStyle = '#fff'; vctx.textAlign = 'center'; vctx.textBaseline = 'middle';
+        vctx.fillText(txt, cx, cy); vctx.textAlign = 'left';
+      } else if (t.state === 'check' || t.state === 'noprice') {
+        path(); vctx.lineWidth = Math.max(3, cardW * 0.035); vctx.strokeStyle = COLORS.check; vctx.stroke();
+      } else if (t.state === 'unknown') {
+        path(); vctx.setLineDash([cardW * 0.08, cardW * 0.06]);
+        vctx.lineWidth = Math.max(3, cardW * 0.035); vctx.strokeStyle = COLORS.unknown; vctx.stroke(); vctx.setLineDash([]);
+      } else if (t.card != null) {
+        // Read and logged, nothing to do: a faint tick of an outline.
+        path(); vctx.lineWidth = Math.max(1.5, cardW * 0.012); vctx.strokeStyle = 'rgba(255,255,255,0.55)'; vctx.stroke();
+      }
+    }
+    gridInfo = { aside, read, onScreen: tracks.length };
+  }
+  let gridInfo = { aside: 0, read: 0, onScreen: 0 };
+
   // Big result strip above the buttons, readable at arm's length.
   function drawBanner(t, W, H, base, dpr) {
     const bar = $('controls').offsetHeight * dpr || 80;
@@ -548,7 +601,9 @@
   }
 
   function updateHud() {
-    $('stats').textContent = `${reverseMode ? 'REVERSE HOLO · ' : ''}Singles ${stats.single} · Inventory ${stats.inventory} · Bundles ${stats.bundle} · Bulk ${stats.bulk}`;
+    $('stats').textContent = isGrid()
+      ? `${reverseMode ? 'REVERSE HOLO · ' : ''}Read ${gridInfo.read} of ${gridInfo.onScreen} · Set aside ${gridInfo.aside} · Logged ${log.length}`
+      : `${reverseMode ? 'REVERSE HOLO · ' : ''}Singles ${stats.single} · Inventory ${stats.inventory} · Bundles ${stats.bundle} · Bulk ${stats.bulk}`;
   }
 
   function loop() {
@@ -591,8 +646,11 @@
       audio.resume();
     } catch (e) { /* no sound */ }
     try {
+      const portrait = window.innerHeight > window.innerWidth;
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+        audio: false, video: { facingMode: { ideal: 'environment' },
+          // Ask for the full-resolution picture in the phone's own orientation, so no rows get cropped.
+          width: { ideal: portrait ? 1080 : 1920 }, height: { ideal: portrait ? 1920 : 1080 } } });
       video.srcObject = stream; await video.play();
     } catch (e) {
       $('load-status').textContent = 'Camera not available: ' + e.message + '. Allow camera access for this site in Safari (aA button → Website Settings → Camera).';
@@ -654,6 +712,42 @@
   $('btn-start').onclick = start;
   $('btn-undo').onclick = undo;
   $('btn-keep').onclick = forceKeep;
+  function applyMode() {
+    $('btn-mode').textContent = isGrid() ? 'One card' : 'Grid';
+    $('btn-keep').style.display = isGrid() ? 'none' : '';
+    $('btn-excel').style.display = isGrid() ? '' : 'none';
+    tracks = []; ghosts = [];
+  }
+  $('btn-mode').onclick = () => {
+    settings.mode = isGrid() ? 'single' : 'grid'; save('bs.settings', settings); applyMode();
+    toast(isGrid() ? 'Grid mode: lay out up to 25 cards, phone overhead. Green = set aside.' : 'One-card mode: fit a card in the corners.', 3500);
+  };
+  $('btn-excel').onclick = () => downloadExcel();
+  $('btn-download-xlsx').onclick = () => downloadExcel();
+  applyMode();
+
+  // ---- Excel export -------------------------------------------------------------
+  function loadScript(src) {
+    return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  }
+  async function downloadExcel() {
+    if (!log.length) return toast('Nothing logged yet');
+    try { if (!window.XLSX) { toast('Preparing Excel file…'); await loadScript('xlsx.full.min.js'); } }
+    catch (e) { return toast('Could not load the Excel tool; use Settings → Download log (CSV)'); }
+    const byNum = v => { const m = String(v).match(/\d+/); return m ? +m[0] : 1e9; };
+    const rows = log.slice().sort((a, b) => String(a.Set).localeCompare(String(b.Set)) || byNum(a.Number) - byNum(b.Number));
+    const cols = ['Set', 'Number', 'Card', 'Rarity', 'Variant', 'Price (USD)', 'Reverse holo price (USD)', 'Group',
+      'Scanned at', 'TCGplayer', 'eBay sold listings', 'Card ID'];
+    const sheetOf = rs => XLSX.utils.json_to_sheet(rs.map(r => Object.fromEntries(cols.map(c => [c, r[c] ?? (c === 'Group' ? rowGroup(r) : '')]))), { header: cols });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, sheetOf(rows), 'All cards');
+    XLSX.utils.book_append_sheet(wb, sheetOf(rows.filter(r => rowGroup(r).startsWith('Single'))), 'Set aside');
+    const setHead = ['Set', 'Cards owned', 'Cards in set', '% complete', 'Missing (count)', 'Missing card numbers',
+      'Combined value (USD)', 'Bundle candidate'];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([setHead, ...setsSnapshot()]), 'Sets');
+    XLSX.writeFile(wb, `pokemon-cards-${stamp().slice(0, 10)}.xlsx`);
+  }
+
   $('btn-reverse').onclick = () => {
     reverseMode = !reverseMode; $('btn-reverse').classList.toggle('on', reverseMode);
     toast(reverseMode ? 'Reverse holo mode ON: using reverse holo prices' : 'Reverse holo mode OFF');

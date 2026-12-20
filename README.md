@@ -12,7 +12,30 @@ A web page that turns your iPhone's camera into a Pokémon bulk sorter. Hold a c
 
 Prices are TCGplayer US market prices. If a reverse holo copy would land in a better pile, the banner says so ("if reverse holo: Single"). Tap **Single** to move the card(s) on screen to Singles.
 
-## Using it
+## Grid mode: 25 cards at a time
+
+Tap **Grid** to switch modes, and tap **One card** to switch back.
+
+1. Lay out up to 25 cards in rows (5 × 5) on a plain, darker surface. Leave a small gap between cards.
+2. Hold or mount the phone overhead, so all the cards fill the screen.
+3. Within a second or two:
+   - Cards worth setting aside (Singles, $1+) light up **green** with their price.
+   - Every other card gets a faint white outline, meaning it was read and logged.
+   - **Yellow** means check it yourself. **Dashed orange** means it couldn't be read: nudge it straight or cut the glare.
+4. Pull out the green cards, clear the table, and lay out the next 25.
+
+Every card that's read is logged with its set, number, name, rarity, price and group. A card that's briefly covered by your hand isn't logged twice. The top bar shows how many cards on screen have been read.
+
+Tap **Excel** to download the log as an Excel file, sorted by set and number. It has three tabs:
+- **All cards**: every card you've logged.
+- **Set aside**: just the Singles.
+- **Sets**: how many of each set you have, which numbers are missing, and the combined value.
+
+The same data also goes to your Google Sheet if you've connected one (below).
+
+Change what counts as "set aside" with the Singles price in ⚙︎ Settings.
+
+## Using it (one card at a time)
 
 1. Open the page in **Safari** on your iPhone and tap **Start camera**. Allow camera access.
 2. Optional: tap **Share → Add to Home Screen** so it opens like an app.
@@ -62,7 +85,7 @@ If you ever change the script, deploy it again with **Deploy → Manage deployme
 
 ## Good to know
 
-- Only English cards are recognised for now.
+- Only English cards are recognised for now. Digital-only Pokémon TCG Pocket cards are left out of the library.
 - Prices are TCGplayer US market prices from TCGdex. When TCGplayer has no price, the scanner uses Cardmarket's price instead, marked "(EU)".
 - A reverse holo looks almost the same as a regular copy to the camera. When the reverse holo is worth keeping, the card's box says so, and you can tap Keep.
 - Everything runs on the phone. Nothing is sent anywhere except price lookups (TCGdex) and your own Google Sheet.
