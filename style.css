@@ -36,10 +36,13 @@ html, body { margin: 0; height: 100%; background: #111; color: #fff; overflow: h
 .legend li { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
 .sw { width: 22px; height: 22px; border-radius: 5px; border: 3px solid; flex: none; }
 .sw.green { border-color: #3cc83c; } .sw.red { border-color: #e63232; }
-.sw.yellow { border-color: #f0d200; } .sw.orange { border-color: #ff8c00; }
+.sw.yellow { border-color: #f0d200; } .sw.blue { border-color: #2f8cff; } .sw.purple { border-color: #b04ee0; } .sw.orange { border-color: #ff8c00; }
 label { display: block; margin: 14px 0; font-size: 15px; color: #ccc; }
 label input[type=number], label input[type=url], label input[type=text] { display: block; width: 100%; margin-top: 6px;
   font-size: 17px; padding: 12px; border-radius: 10px; border: 1px solid #444; background: #222; color: #fff; }
 label.row { display: flex; align-items: center; gap: 10px; font-size: 17px; color: #fff; }
 label.row input { width: 22px; height: 22px; }
 .small { font-size: 14px !important; color: #aaa !important; }
+
+.panel h3 { margin: 22px 0 4px; font-size: 18px; }
+#hud #stats { font-size: 14px; }

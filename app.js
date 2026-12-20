@@ -11,23 +11,30 @@
   const PRICE_TTL = 24 * 3600 * 1000;
   const TCGDEX = 'https://api.tcgdex.net/v2/en/cards/';
   const REGULAR = ['normal', 'holofoil', 'unlimited-holofoil', 'unlimited', '1st-edition-holofoil', '1st-edition'];
-  const COLUMNS = ['Scanned at', 'Status', 'Card', 'Set', 'Number', 'Rarity', 'Variant', 'Price (USD)',
+  const COLUMNS = ['Scanned at', 'Group', 'Card', 'Set', 'Number', 'Rarity', 'Variant', 'Price (USD)',
     'Reverse holo price (USD)', 'TCGplayer', 'eBay sold listings', 'Card ID', 'Scan ID'];
-  const COLORS = { keep: '#3cc83c', bulk: '#e63232', check: '#f0d200', noprice: '#f0d200',
+  // The four sell groups, plus two "look at it yourself" states.
+  const COLORS = { single: '#3cc83c', inventory: '#2f8cff', bundle: '#b04ee0', bulk: '#e63232',
+    check: '#f0d200', noprice: '#f0d200',
     unknown: '#ff8c00', looking: '#aaaaaa', pricing: '#aaaaaa' };
-  const STATUS = { keep: 'Keep', bulk: 'Bulk', check: 'Check', noprice: 'No price' };
+  const STATUS = { single: 'Single', inventory: 'Inventory', bundle: 'Set bundle', bulk: 'Bulk lot',
+    check: 'Check', noprice: 'No price' };
+  const BANNER = { single: 'SINGLE', inventory: 'INVENTORY', bundle: 'SET BUNDLE', bulk: 'BULK LOT',
+    check: 'CHECK', noprice: 'NO PRICE' };
+  const FILED = ['single', 'inventory', 'bundle', 'bulk'];
 
   const $ = id => document.getElementById(id);
   const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Phone storage is full: download and clear the log'); } };
 
-  const settings = Object.assign({ threshold: 0.5, sheetUrl: '', sheetToken: '', sound: true, bulkSound: false },
-    load('bs.settings', {}));
+  const settings = Object.assign({ singleMin: 1.0, inventoryMin: 0.10, bundlePct: 30,
+    sheetUrl: '', sheetToken: '', sound: true, bulkSound: false }, load('bs.settings', {}));
+  delete settings.threshold; // replaced by the group cutoffs
   let cv = null, data = null, reverseMode = false;
   let tracks = [], nextTrackId = 1;
   let log = load('bs.log', []);              // every logged card (rows as objects)
   let sessionRows = [];                       // this session's rows, newest last (for undo)
-  let stats = { scanned: 0, kept: 0, value: 0 };
+  let stats = { scanned: 0, single: 0, inventory: 0, bundle: 0, bulk: 0, value: 0 };
 
   // ---- feedback -------------------------------------------------------------
   let toastTimer = null;
@@ -50,7 +57,9 @@
     });
   }
   const chime = kind => {
-    if (kind === 'keep' && settings.sound) tone([880, 1320], 0.25, 0.35);
+    if (kind === 'single' && settings.sound) tone([880, 1320], 0.25, 0.35);
+    else if (kind === 'inventory' && settings.sound) tone([660], 0.18, 0.25);
+    else if (kind === 'bundle' && settings.sound) tone([520, 780], 0.16, 0.22);
     else if (kind === 'bulk' && settings.bulkSound) tone([220], 0.08, 0.15);
     else if (kind === 'undo') tone([660, 440], 0.15, 0.25);
   };
@@ -142,6 +151,8 @@
     if (job.kind === 'append') {
       while (take < sheetQueue.length && take < 50 && sheetQueue[take].kind === 'append') take++;
       payload = { action: 'append', rows: sheetQueue.slice(0, take).map(j => j.row) };
+    } else if (job.kind === 'sets') {
+      payload = { action: 'sets', rows: job.rows };
     } else {
       payload = { action: 'remove', scanIds: [job.scanId] };
     }
@@ -164,6 +175,55 @@
   const stamp = () => { const d = new Date(), p = x => String(x).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
 
+  const rowGroup = r => String(r.Group || r.Status || '');
+  const groupKey = label => Object.keys(STATUS).find(k => label.startsWith(STATUS[k])) || '';
+
+  // ---- sets: which cards of each set you have ---------------------------------
+  let idToIdx = null, setCards = null, owned = new Map(); // set index -> Set of card indexes
+  function buildSetIndex() {
+    idToIdx = new Map(data.cards.map((c, i) => [c[0], i]));
+    setCards = new Map();
+    data.cards.forEach((c, i) => { if (!setCards.has(c[3])) setCards.set(c[3], []); setCards.get(c[3]).push(i); });
+    owned = new Map();
+    log.forEach(r => addOwned(r['Card ID']));
+  }
+  function addOwned(cardId) {
+    const i = idToIdx.get(cardId); if (i == null) return;
+    const si = data.cards[i][3];
+    if (!owned.has(si)) owned.set(si, new Set());
+    owned.get(si).add(i);
+  }
+  function rebuildOwned() { owned = new Map(); log.forEach(r => addOwned(r['Card ID'])); }
+  function setTotal(si) { return data.sets[si][1] || setCards.get(si).length; }
+  function setPct(si, extra) {
+    const have = new Set(owned.get(si) || []); if (extra != null) have.add(extra);
+    return 100 * have.size / setTotal(si);
+  }
+  function setsSnapshot() {
+    const rows = [];
+    for (const [si, have] of owned) {
+      const all = setCards.get(si);
+      const missing = all.filter(i => !have.has(i)).map(i => data.cards[i][2]);
+      let value = 0;
+      have.forEach(i => { const p = priceCache[data.cards[i][0]]; if (p && p.regular != null) value += p.regular; });
+      const pct = 100 * have.size / setTotal(si);
+      rows.push([data.sets[si][0], have.size, setTotal(si), Math.round(pct), missing.length,
+        missing.join(', '), Math.round(value * 100) / 100, pct >= settings.bundlePct ? 'Yes' : 'No']);
+    }
+    rows.sort((a, b) => b[3] - a[3]);
+    return rows;
+  }
+  let setsTimer = null;
+  function queueSets() {
+    if (setsTimer) return; // at most one update every few seconds
+    setsTimer = setTimeout(() => {
+      setsTimer = null;
+      if (!settings.sheetUrl) return;
+      sheetQueue = sheetQueue.filter(j => j.kind !== 'sets');
+      queueSheet({ kind: 'sets', rows: setsSnapshot() });
+    }, 4000);
+  }
+
   function logCard(t) {
     const [id, name, number, si] = data.cards[t.card];
     const [setName, setTotal] = data.sets[si];
@@ -172,7 +232,7 @@
     const variant = reverseMode && info.reverse != null ? 'reverse-holofoil' : (info.variant || '');
     const status = STATUS[t.state] + (t.forcedKeep ? ' (manual)' : '');
     const row = {
-      'Scanned at': stamp(), 'Status': status, 'Card': name, 'Set': setName,
+      'Scanned at': stamp(), 'Group': status, 'Card': name, 'Set': setName,
       'Number': setTotal ? `${number}/${setTotal}` : number, 'Rarity': info.rarity || '', 'Variant': variant,
       'Price (USD)': price != null ? Math.round(price * 100) / 100 : '',
       'Reverse holo price (USD)': info.reverse != null ? Math.round(info.reverse * 100) / 100 : '',
@@ -182,15 +242,21 @@
     log.push(row); save('bs.log', log); sessionRows.push(row);
     queueSheet({ kind: 'append', row: COLUMNS.map(c => row[c]) });
     t.loggedRow = row;
+    addOwned(id); queueSets();
     stats.scanned++;
-    if (status.startsWith('Keep')) { stats.kept++; stats.value += price || 0; chime('keep'); }
+    if (stats[t.state] != null) stats[t.state]++;
+    if (t.state === 'single' || t.state === 'inventory') stats.value += price || 0;
+    chime(t.state);
   }
   function removeRow(row) {
     log = log.filter(r => r !== row && r['Scan ID'] !== row['Scan ID']); save('bs.log', log);
     sessionRows = sessionRows.filter(r => r !== row);
     queueSheet({ kind: 'remove', scanId: row['Scan ID'] });
+    rebuildOwned(); queueSets();
     stats.scanned--;
-    if (row.Status.startsWith('Keep')) { stats.kept--; stats.value -= row['Price (USD)'] || 0; }
+    const g = groupKey(rowGroup(row));
+    if (stats[g] != null) stats[g]--;
+    if (g === 'single' || g === 'inventory') stats.value -= row['Price (USD)'] || 0;
   }
   function undo() {
     const row = sessionRows[sessionRows.length - 1];
@@ -198,12 +264,12 @@
     removeRow(row);
     tracks.forEach(t => { if (t.loggedRow === row) { t.forcedKeep = false; t.state = 'undone'; } });
     chime('undo');
-    toast(`Removed ${row.Card} (${row.Status})`);
+    toast(`Removed ${row.Card} (${rowGroup(row)})`);
   }
   function forceKeep() {
     let n = 0;
-    tracks.forEach(t => { if (t.card != null && t.state !== 'keep' && t.state !== 'undone') { t.forcedKeep = true; n++; } });
-    toast(n ? `Keeping ${n} card(s)` : 'No identified cards to keep');
+    tracks.forEach(t => { if (t.card != null && t.state !== 'single' && t.state !== 'undone') { t.forcedKeep = true; n++; } });
+    toast(n ? `Moved ${n} card(s) to Singles` : 'No identified cards on screen');
   }
 
   // ---- recognition ------------------------------------------------------------
@@ -246,14 +312,19 @@
     return { idx: best.idx, cands: cands.slice(0, 6), score: best.score };
   }
 
+  const priceTier = p => p >= settings.singleMin ? 'single' : p >= settings.inventoryMin ? 'inventory' : 'low';
+
   function decide(t) {
     const prices = t.cands.map(priceFor);
     if (prices.some(([, info]) => info == null)) return 'pricing';
     const known = prices.map(([p]) => p).filter(p => p != null);
     if (!known.length) return 'noprice';
-    const flags = new Set(known.map(p => p >= settings.threshold));
-    if (flags.size > 1) return 'check';
-    return flags.has(true) ? 'keep' : 'bulk';
+    const tiers = new Set(known.map(priceTier));
+    if (tiers.size > 1) return 'check';
+    const tier = [...tiers][0];
+    if (tier !== 'low') return tier;
+    // Cheap card: a set bundle if you own enough of its set, otherwise a bulk lot.
+    return setPct(data.cards[t.card][3], t.card) >= settings.bundlePct ? 'bundle' : 'bulk';
   }
 
   const center = q => [q.reduce((s, p) => s + p[0], 0) / 4, q.reduce((s, p) => s + p[1], 0) / 4];
@@ -310,10 +381,10 @@
       }
       if (t.state === 'undone') continue;
       const prev = t.state;
-      t.state = t.forcedKeep ? 'keep' : decide(t);
+      t.state = t.forcedKeep ? 'single' : decide(t);
       if (STATUS[t.state]) {
         if (!t.loggedRow) logCard(t);
-        else if (t.forcedKeep && !t.loggedRow.Status.startsWith('Keep')) { removeRow(t.loggedRow); logCard(t); }
+        else if (t.forcedKeep && !rowGroup(t.loggedRow).startsWith('Single')) { removeRow(t.loggedRow); logCard(t); }
       }
       if (t.state === 'bulk' && prev !== 'bulk') chime('bulk');
     }
@@ -376,7 +447,7 @@
       if (STATUS[t.state] && (!main || t.isGuide)) main = t;
       const color = COLORS[t.state] || '#aaa';
       const pts = t.quad.map(P);
-      const strong = t.state === 'keep' || t.state === 'bulk';
+      const strong = FILED.includes(t.state);
       vctx.beginPath(); pts.forEach((p, i) => i ? vctx.lineTo(p[0], p[1]) : vctx.moveTo(p[0], p[1])); vctx.closePath();
       if (strong) { vctx.globalAlpha = 0.2; vctx.fillStyle = color; vctx.fill(); vctx.globalAlpha = 1; }
       vctx.lineWidth = strong ? base * 0.45 : base * 0.2; vctx.strokeStyle = color; vctx.stroke();
@@ -394,8 +465,10 @@
           if (!reverseMode && info && info.reverse != null) lines.push([`reverse holo $${info.reverse.toFixed(2)}`, 0.7, false]);
         } else lines.push([t.state === 'pricing' ? 'getting price…' : 'no price found', 0.85, false]);
         if (t.state === 'check') lines.push(['CHECK: reprints differ', 0.8, true]);
-        else if (t.state === 'bulk' && !reverseMode && info && (info.reverse || 0) >= settings.threshold)
-          lines.push(['KEEP if reverse holo (tap Keep)', 0.8, true]);
+        else if (!reverseMode && info && info.reverse != null && FILED.includes(t.state)) {
+          const rt = priceTier(info.reverse);
+          if (rt !== 'low' && FILED.indexOf(rt) < FILED.indexOf(t.state)) lines.push([`If reverse holo: ${STATUS[rt]}`, 0.8, true]);
+        }
       } else if (t.state === 'unknown') {
         lines.push(["Can't identify", 1.0, true]); lines.push(['straighten / less glare', 0.8, false]);
       } else lines.push(['…', 1.0, true]);
@@ -451,7 +524,7 @@
     }
     const [price] = priceFor(t.card);
     const name = data.cards[t.card][1];
-    const word = { keep: 'KEEP', bulk: 'BULK', check: 'CHECK', noprice: 'NO PRICE' }[t.state];
+    const word = BANNER[t.state];
     vctx.fillStyle = COLORS[t.state]; vctx.fillRect(0, y, W, bh);
     vctx.fillStyle = t.state === 'check' || t.state === 'noprice' ? '#111' : '#fff';
     vctx.textBaseline = 'middle'; vctx.textAlign = 'left';
@@ -459,14 +532,23 @@
     const left = `${word}${price != null ? '  $' + price.toFixed(2) : ''}`;
     vctx.fillText(left, base * 0.7, y + bh * 0.38);
     vctx.font = `600 ${base * 0.9}px -apple-system, sans-serif`;
+    const si = data.cards[t.card][3];
     let sub = name;
     if (t.state === 'check') sub += ': reprints have different prices';
+    else if (t.state === 'bundle' || t.state === 'bulk') {
+      const have = (owned.get(si) || new Set()).size;
+      sub += ` · ${data.sets[si][0]} ${have}/${setTotal(si)}`;
+    }
+    const [, info] = priceFor(t.card);
+    if (!reverseMode && info && info.reverse != null && FILED.includes(t.state)) {
+      const rt = priceTier(info.reverse);
+      if (rt !== 'low' && FILED.indexOf(rt) < FILED.indexOf(t.state)) sub += ` · if reverse holo: ${STATUS[rt]}`;
+    }
     vctx.fillText(sub, base * 0.75, y + bh * 0.78);
   }
 
   function updateHud() {
-    $('stats').textContent = `${reverseMode ? 'REVERSE HOLO MODE · ' : ''}Cards ${stats.scanned} · Keepers ${stats.kept} ($${stats.value.toFixed(2)})`;
-    $('cutoff-label').textContent = '$' + settings.threshold.toFixed(2);
+    $('stats').textContent = `${reverseMode ? 'REVERSE HOLO · ' : ''}Singles ${stats.single} · Inventory ${stats.inventory} · Bundles ${stats.bundle} · Bulk ${stats.bulk}`;
   }
 
   function loop() {
@@ -487,6 +569,7 @@
       fetch('data/art.bin').then(r => r.arrayBuffer()),
     ]);
     data = { cards: meta.cards, sets: meta.sets, built: meta.built, inner: new Uint8Array(inner), art: new Uint8Array(art) };
+    buildSetIndex();
     checkReady();
   }
   window.cvScriptLoaded = () => {
@@ -528,7 +611,9 @@
 
   // ---- settings & buttons ---------------------------------------------------
   function openSettings() {
-    $('set-threshold').value = settings.threshold;
+    $('set-single').value = settings.singleMin;
+    $('set-inventory').value = settings.inventoryMin;
+    $('set-bundle').value = settings.bundlePct;
     $('set-sheet-url').value = settings.sheetUrl;
     $('set-sheet-token').value = settings.sheetToken;
     $('set-sound').checked = settings.sound;
@@ -538,8 +623,12 @@
     $('settings').classList.remove('hidden');
   }
   function closeSettings() {
-    const th = parseFloat($('set-threshold').value);
-    if (!isNaN(th) && th >= 0) settings.threshold = th;
+    const num = (id, min) => { const v = parseFloat($(id).value); return isNaN(v) || v < min ? null : v; };
+    settings.singleMin = num('set-single', 0) ?? settings.singleMin;
+    settings.inventoryMin = num('set-inventory', 0) ?? settings.inventoryMin;
+    settings.bundlePct = num('set-bundle', 1) ?? settings.bundlePct;
+    if (settings.inventoryMin > settings.singleMin) settings.inventoryMin = settings.singleMin;
+    queueSets();
     const url = $('set-sheet-url').value.trim();
     if (url !== settings.sheetUrl) { settings.sheetUrl = url; setSheetStatus(url ? 'Sheet: connecting' : 'Sheet: not set up (saved on phone)'); }
     settings.sheetToken = $('set-sheet-token').value.trim();
@@ -558,7 +647,7 @@
   }
   function clearLog() {
     if (!confirm(`Delete all ${log.length} cards saved on this phone? Your Google Sheet is not affected.`)) return;
-    log = []; sessionRows = []; save('bs.log', log);
+    log = []; sessionRows = []; save('bs.log', log); rebuildOwned();
     $('log-count').textContent = '0 cards saved on this phone.';
   }
 
@@ -569,8 +658,6 @@
     reverseMode = !reverseMode; $('btn-reverse').classList.toggle('on', reverseMode);
     toast(reverseMode ? 'Reverse holo mode ON: using reverse holo prices' : 'Reverse holo mode OFF');
   };
-  $('btn-minus').onclick = () => { settings.threshold = Math.max(0, Math.round((settings.threshold - 0.25) * 100) / 100); save('bs.settings', settings); };
-  $('btn-plus').onclick = () => { settings.threshold = Math.round((settings.threshold + 0.25) * 100) / 100; save('bs.settings', settings); };
   $('btn-settings').onclick = openSettings;
   $('btn-close-settings').onclick = closeSettings;
   $('btn-download').onclick = downloadCsv;

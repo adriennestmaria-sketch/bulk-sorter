@@ -1,34 +1,38 @@
-// Paste this into your Google Sheet: Extensions > Apps Script.
-// Change TOKEN to any password-like word, and put the same word in config.json.
+// Bulk Sorter: paste this into your Google Sheet (Extensions > Apps Script).
+// Change TOKEN to any made-up password, and type the same password into the app's Settings.
 const TOKEN = 'change-me';
-const HEADERS = ['Scanned at', 'Status', 'Card', 'Set', 'Number', 'Rarity', 'Variant',
+
+const HEADERS = ['Scanned at', 'Group', 'Card', 'Set', 'Number', 'Rarity', 'Variant',
                  'Price (USD)', 'Reverse holo price (USD)', 'TCGplayer', 'eBay sold listings',
                  'Card ID', 'Scan ID'];
-const STATUS_COL = HEADERS.indexOf('Status');
+const SET_HEADERS = ['Set', 'Cards owned', 'Cards in set', '% complete', 'Missing (count, incl. secret rares)',
+                     'Missing card numbers', 'Combined value (USD)', 'Bundle candidate'];
+const GROUP_COL = HEADERS.indexOf('Group');
 const SCAN_ID_COL = HEADERS.indexOf('Scan ID') + 1;
-const COLORS = { 'Keep': '#d9f2d9', 'Check': '#fff2b3', 'No price': '#fff2b3' };
+// Rows of these groups also get their own tab.
+const GROUP_TABS = { 'Single': 'Singles', 'Inventory': 'Inventory' };
+const COLORS = { 'Single': '#d9f2d9', 'Inventory': '#dbe9ff', 'Set bundle': '#efdcf7',
+                 'Check': '#fff2b3', 'No price': '#fff2b3' };
 
-function tab(name) {
+function tab(name, headers) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getSheetByName(name);
   if (!sheet) sheet = ss.insertSheet(name);
   if (sheet.getLastRow() === 0) {
-    sheet.appendRow(HEADERS);
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
     sheet.setFrozenRows(1);
-    sheet.getRange(1, 1, 1, HEADERS.length).setFontWeight('bold');
   }
   return sheet;
 }
 
+const groupOf = row => String(row[GROUP_COL]).split(' (')[0];
+
 function addRows(sheet, rows) {
   if (!rows.length) return;
   const start = sheet.getLastRow() + 1;
-  sheet.getRange(start, 1, rows.length, HEADERS.length).setValues(rows);
-  const colors = rows.map(r => {
-    const c = COLORS[String(r[STATUS_COL]).split(' (')[0]] || null;
-    return HEADERS.map(() => c);
-  });
-  sheet.getRange(start, 1, rows.length, HEADERS.length).setBackgrounds(colors);
+  const range = sheet.getRange(start, 1, rows.length, HEADERS.length);
+  range.setValues(rows);
+  range.setBackgrounds(rows.map(r => HEADERS.map(() => COLORS[groupOf(r)] || null)));
 }
 
 function removeIds(sheet, ids) {
@@ -41,6 +45,15 @@ function removeIds(sheet, ids) {
   }
 }
 
+function writeSets(rows) {
+  const sheet = tab('Sets', SET_HEADERS);
+  if (sheet.getLastRow() > 1) sheet.getRange(2, 1, sheet.getLastRow() - 1, SET_HEADERS.length).clearContent().setBackground(null);
+  if (!rows.length) return;
+  const range = sheet.getRange(2, 1, rows.length, SET_HEADERS.length);
+  range.setValues(rows);
+  range.setBackgrounds(rows.map(r => SET_HEADERS.map(() => r[7] === 'Yes' ? '#efdcf7' : null)));
+}
+
 function doPost(e) {
   const data = JSON.parse(e.postData.contents);
   if (data.token !== TOKEN) return reply({ ok: false, error: 'wrong token' });
@@ -48,16 +61,18 @@ function doPost(e) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
-    const all = tab('All Scans');
-    const keepers = tab('Keepers');
     if (data.action === 'append') {
       const rows = data.rows.map(r => r.slice(0, HEADERS.length));
-      addRows(all, rows);
-      addRows(keepers, rows.filter(r => String(r[STATUS_COL]).indexOf('Keep') === 0));
+      addRows(tab('All Scans', HEADERS), rows);
+      for (const group in GROUP_TABS) {
+        addRows(tab(GROUP_TABS[group], HEADERS), rows.filter(r => groupOf(r) === group));
+      }
     } else if (data.action === 'remove') {
       const ids = data.scanIds.map(String);
-      removeIds(all, ids);
-      removeIds(keepers, ids);
+      removeIds(tab('All Scans', HEADERS), ids);
+      for (const group in GROUP_TABS) removeIds(tab(GROUP_TABS[group], HEADERS), ids);
+    } else if (data.action === 'sets') {
+      writeSets(data.rows);
     }
   } finally {
     lock.releaseLock();
