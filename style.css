@@ -46,3 +46,6 @@ label.row input { width: 22px; height: 22px; }
 
 .panel h3 { margin: 22px 0 4px; font-size: 18px; }
 #hud #stats { font-size: 14px; }
+
+label textarea { display: block; width: 100%; margin-top: 6px; font-size: 15px; padding: 10px; border-radius: 10px;
+  border: 1px solid #444; background: #222; color: #fff; font-family: inherit; }

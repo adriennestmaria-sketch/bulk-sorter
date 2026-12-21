@@ -12,10 +12,10 @@
   const TCGDEX = 'https://api.tcgdex.net/v2/en/cards/';
   const REGULAR = ['normal', 'holofoil', 'unlimited-holofoil', 'unlimited', '1st-edition-holofoil', '1st-edition'];
   const COLUMNS = ['Scanned at', 'Group', 'Card', 'Set', 'Number', 'Rarity', 'Variant', 'Price (USD)',
-    'Reverse holo price (USD)', 'TCGplayer', 'eBay sold listings', 'Card ID', 'Scan ID'];
+    'Reverse holo price (USD)', 'TCGplayer', 'eBay sold listings', 'Card ID', 'Scan ID', 'Cute'];
   // The four sell groups, plus two "look at it yourself" states.
   const COLORS = { single: '#3cc83c', inventory: '#2f8cff', bundle: '#b04ee0', bulk: '#e63232',
-    check: '#f0d200', noprice: '#f0d200',
+    check: '#f0d200', noprice: '#f0d200', cute: '#ff4fa3',
     unknown: '#ff8c00', looking: '#aaaaaa', pricing: '#aaaaaa' };
   const STATUS = { single: 'Single', inventory: 'Inventory', bundle: 'Set bundle', bulk: 'Bulk lot',
     check: 'Check', noprice: 'No price' };
@@ -27,9 +27,26 @@
   const load = (k, d) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } };
   const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Phone storage is full: download and clear the log'); } };
 
-  const settings = Object.assign({ mode: 'single', singleMin: 1.0, inventoryMin: 0.10, bundlePct: 30,
+  const CUTE_DEFAULT = 'Pichu, Cleffa, Igglybuff, Togepi, Tyrogue, Smoochum, Elekid, Magby, Azurill, Wynaut, Budew, ' +
+    'Chingling, Bonsly, Mime Jr., Happiny, Munchlax, Riolu, Mantyke, Toxel, Pikachu, Eevee, Vaporeon, Jolteon, Flareon, ' +
+    'Espeon, Umbreon, Leafeon, Glaceon, Sylveon, Jigglypuff, Wigglytuff, Clefairy, Vulpix, Psyduck, Slowpoke, Snorlax, Mew, ' +
+    'Bulbasaur, Charmander, Squirtle, Chikorita, Cyndaquil, Totodile, Marill, Azumarill, Hoppip, Wooper, Mareep, Teddiursa, ' +
+    'Phanpy, Treecko, Torchic, Mudkip, Skitty, Plusle, Minun, Swablu, Spheal, Snorunt, Turtwig, Chimchar, Piplup, Pachirisu, ' +
+    'Buneary, Shaymin, Snivy, Tepig, Oshawott, Minccino, Emolga, Joltik, Cottonee, Chespin, Fennekin, Froakie, Dedenne, ' +
+    'Swirlix, Spritzee, Goomy, Rowlet, Litten, Popplio, Rockruff, Mimikyu, Comfey, Cutiefly, Bounsweet, Morelull, Togedemaru, ' +
+    'Grookey, Scorbunny, Sobble, Yamper, Wooloo, Applin, Milcery, Alcremie, Snom, Hatenna, Sprigatito, Fuecoco, Quaxly, ' +
+    'Pawmi, Fidough, Smoliv, Tandemaus, Maushold, Tinkatink, Cetoddle';
+  const settings = Object.assign({ mode: 'grid', showSets: true, cuteList: CUTE_DEFAULT, singleMin: 1.0, inventoryMin: 0.10, bundlePct: 30,
     sheetUrl: '', sheetToken: '', sound: true, bulkSound: false }, load('bs.settings', {}));
   delete settings.threshold; // replaced by the group cutoffs
+  let cuteRe = null;
+  function buildCute() {
+    const names = settings.cuteList.split(/[,\n]/).map(x => x.trim()).filter(Boolean)
+      .map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    cuteRe = names.length ? new RegExp('(^|[^A-Za-z])(' + names.join('|') + ')($|[^A-Za-z])', 'i') : null;
+  }
+  buildCute();
+  const isCute = idx => !!(cuteRe && cuteRe.test(data.cards[idx][1]));
   let cv = null, data = null, reverseMode = false;
   let tracks = [], nextTrackId = 1;
   let ghosts = []; // cards that just left view (a hand reaching in): don't log them twice
@@ -240,7 +257,7 @@
       'Price (USD)': price != null ? Math.round(price * 100) / 100 : '',
       'Reverse holo price (USD)': info.reverse != null ? Math.round(info.reverse * 100) / 100 : '',
       'TCGplayer': tcgLink(info.productId, name), 'eBay sold listings': ebayLink(name, setName, number),
-      'Card ID': id, 'Scan ID': Math.random().toString(16).slice(2, 12),
+      'Card ID': id, 'Scan ID': Math.random().toString(16).slice(2, 12), 'Cute': isCute(t.card) ? 'Yes' : '',
     };
     log.push(row); save('bs.log', log); sessionRows.push(row);
     queueSheet({ kind: 'append', row: COLUMNS.map(c => row[c]) });
@@ -529,37 +546,50 @@
 
   // Overhead grid: only the cards worth setting aside light up.
   function drawGrid(P, W, H, base, dpr) {
-    let aside = 0, read = 0;
+    let aside = 0, read = 0, cuteCount = 0;
     for (const t of tracks) {
       if (t.state === 'undone') continue;
       const pts = t.quad.map(P);
       const path = () => { vctx.beginPath(); pts.forEach((p, i) => i ? vctx.lineTo(p[0], p[1]) : vctx.moveTo(p[0], p[1])); vctx.closePath(); };
       const cardW = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
       if (t.card != null) read++;
+      const cx = pts.reduce((a, p) => a + p[0], 0) / 4, cy = pts.reduce((a, p) => a + p[1], 0) / 4;
+      const tag = (txt, px, bg, y, weight = 800) => {
+        vctx.font = `${weight} ${px}px -apple-system, sans-serif`;
+        let t2 = txt; const maxW = cardW * 1.02;
+        while (t2.length > 2 && vctx.measureText(t2).width + px * 0.5 > maxW) t2 = t2.slice(0, -2) + '…';
+        const tw = Math.min(maxW, vctx.measureText(t2).width + px * 0.5);
+        vctx.fillStyle = bg; vctx.fillRect(cx - tw / 2, y - px * 0.7, tw, px * 1.4);
+        vctx.fillStyle = '#fff'; vctx.textAlign = 'center'; vctx.textBaseline = 'middle';
+        vctx.fillText(t2, cx, y); vctx.textAlign = 'left';
+      };
+      const cute = t.card != null && isCute(t.card);
       if (t.state === 'single') {
         aside++;
         path(); vctx.globalAlpha = 0.28; vctx.fillStyle = COLORS.single; vctx.fill(); vctx.globalAlpha = 1;
         vctx.lineWidth = Math.max(4, cardW * 0.07); vctx.strokeStyle = COLORS.single; vctx.stroke();
         const [price] = priceFor(t.card);
-        const cx = pts.reduce((a, p) => a + p[0], 0) / 4, cy = pts.reduce((a, p) => a + p[1], 0) / 4;
-        const px = Math.max(12, cardW / 4.2);
-        const txt = price != null ? '$' + price.toFixed(2) : '★';
-        vctx.font = `800 ${px}px -apple-system, sans-serif`;
-        const tw = vctx.measureText(txt).width + px * 0.6;
-        vctx.fillStyle = 'rgba(10,60,10,0.9)'; vctx.fillRect(cx - tw / 2, cy - px * 0.75, tw, px * 1.5);
-        vctx.fillStyle = '#fff'; vctx.textAlign = 'center'; vctx.textBaseline = 'middle';
-        vctx.fillText(txt, cx, cy); vctx.textAlign = 'left';
-      } else if (t.state === 'check' || t.state === 'noprice') {
+        tag(price != null ? '$' + price.toFixed(2) : '★', Math.max(12, cardW / 4.2), 'rgba(10,60,10,0.9)', cy);
+      } else if (cute) {
+        path(); vctx.globalAlpha = 0.22; vctx.fillStyle = COLORS.cute; vctx.fill(); vctx.globalAlpha = 1;
+        vctx.lineWidth = Math.max(4, cardW * 0.06); vctx.strokeStyle = COLORS.cute; vctx.stroke();
+      } else if (t.state === 'check') {
         path(); vctx.lineWidth = Math.max(3, cardW * 0.035); vctx.strokeStyle = COLORS.check; vctx.stroke();
       } else if (t.state === 'unknown') {
         path(); vctx.setLineDash([cardW * 0.08, cardW * 0.06]);
         vctx.lineWidth = Math.max(3, cardW * 0.035); vctx.strokeStyle = COLORS.unknown; vctx.stroke(); vctx.setLineDash([]);
       } else if (t.card != null) {
-        // Read and logged, nothing to do: a faint tick of an outline.
+        // Read and logged, nothing to do: a faint outline.
         path(); vctx.lineWidth = Math.max(1.5, cardW * 0.012); vctx.strokeStyle = 'rgba(255,255,255,0.55)'; vctx.stroke();
       }
+      if (cute) { cuteCount++; tag('♥ CUTE', Math.max(10, cardW / 7), 'rgba(200,40,120,0.92)', cy - cardW * 0.42); }
+      if (t.card != null && settings.showSets) {
+        const [, , number, si] = data.cards[t.card];
+        const label = (t.state === 'check' ? 'set? ' : '') + `${data.sets[si][0]} ${number}`;
+        tag(label, Math.max(9, cardW / 9.5), 'rgba(0,0,0,0.78)', cy + cardW * 0.55, 600);
+      }
     }
-    gridInfo = { aside, read, onScreen: tracks.length };
+    gridInfo = { aside, read, cute: cuteCount, onScreen: tracks.length };
   }
   let gridInfo = { aside: 0, read: 0, onScreen: 0 };
 
@@ -587,6 +617,7 @@
     vctx.font = `600 ${base * 0.9}px -apple-system, sans-serif`;
     const si = data.cards[t.card][3];
     let sub = name;
+    if (isCute(t.card)) sub = '♥ CUTE · ' + sub;
     if (t.state === 'check') sub += ': reprints have different prices';
     else if (t.state === 'bundle' || t.state === 'bulk') {
       const have = (owned.get(si) || new Set()).size;
@@ -602,7 +633,7 @@
 
   function updateHud() {
     $('stats').textContent = isGrid()
-      ? `${reverseMode ? 'REVERSE HOLO · ' : ''}Read ${gridInfo.read} of ${gridInfo.onScreen} · Set aside ${gridInfo.aside} · Logged ${log.length}`
+      ? `${reverseMode ? 'REVERSE HOLO · ' : ''}Read ${gridInfo.read} of ${gridInfo.onScreen} · Set aside ${gridInfo.aside} · Cute ${gridInfo.cute || 0} · Logged ${log.length}`
       : `${reverseMode ? 'REVERSE HOLO · ' : ''}Singles ${stats.single} · Inventory ${stats.inventory} · Bundles ${stats.bundle} · Bulk ${stats.bulk}`;
   }
 
@@ -672,6 +703,8 @@
     $('set-single').value = settings.singleMin;
     $('set-inventory').value = settings.inventoryMin;
     $('set-bundle').value = settings.bundlePct;
+    $('set-show-sets').checked = settings.showSets;
+    $('set-cute').value = settings.cuteList;
     $('set-sheet-url').value = settings.sheetUrl;
     $('set-sheet-token').value = settings.sheetToken;
     $('set-sound').checked = settings.sound;
@@ -686,6 +719,8 @@
     settings.inventoryMin = num('set-inventory', 0) ?? settings.inventoryMin;
     settings.bundlePct = num('set-bundle', 1) ?? settings.bundlePct;
     if (settings.inventoryMin > settings.singleMin) settings.inventoryMin = settings.singleMin;
+    settings.showSets = $('set-show-sets').checked;
+    settings.cuteList = $('set-cute').value.trim(); buildCute();
     queueSets();
     const url = $('set-sheet-url').value.trim();
     if (url !== settings.sheetUrl) { settings.sheetUrl = url; setSheetStatus(url ? 'Sheet: connecting' : 'Sheet: not set up (saved on phone)'); }
@@ -736,15 +771,30 @@
     catch (e) { return toast('Could not load the Excel tool; use Settings → Download log (CSV)'); }
     const byNum = v => { const m = String(v).match(/\d+/); return m ? +m[0] : 1e9; };
     const rows = log.slice().sort((a, b) => String(a.Set).localeCompare(String(b.Set)) || byNum(a.Number) - byNum(b.Number));
-    const cols = ['Set', 'Number', 'Card', 'Rarity', 'Variant', 'Price (USD)', 'Reverse holo price (USD)', 'Group',
+    const cols = ['Set', 'Number', 'Card', 'Rarity', 'Variant', 'Price (USD)', 'Reverse holo price (USD)', 'Group', 'Cute',
       'Scanned at', 'TCGplayer', 'eBay sold listings', 'Card ID'];
     const sheetOf = rs => XLSX.utils.json_to_sheet(rs.map(r => Object.fromEntries(cols.map(c => [c, r[c] ?? (c === 'Group' ? rowGroup(r) : '')]))), { header: cols });
     const wb = XLSX.utils.book_new();
+    // One row per different card, with how many copies you have.
+    const qty = new Map();
+    for (const r of rows) {
+      const k = r['Card ID'];
+      if (!qty.has(k)) qty.set(k, { r, n: 0 });
+      qty.get(k).n++;
+    }
+    const invHead = ['Set', 'Number', 'Card', 'Rarity', 'Quantity', 'Price each (USD)', 'Total (USD)', 'Cute', 'TCGplayer'];
+    const inv = [...qty.values()].map(({ r, n }) => {
+      const p = typeof r['Price (USD)'] === 'number' ? r['Price (USD)'] : null;
+      return [r.Set, r.Number, r.Card, r.Rarity, n, p ?? '', p != null ? Math.round(p * n * 100) / 100 : '', r.Cute || '', r.TCGplayer];
+    });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([invHead, ...inv]), 'Inventory');
     XLSX.utils.book_append_sheet(wb, sheetOf(rows), 'All cards');
     XLSX.utils.book_append_sheet(wb, sheetOf(rows.filter(r => rowGroup(r).startsWith('Single'))), 'Set aside');
-    const setHead = ['Set', 'Cards owned', 'Cards in set', '% complete', 'Missing (count)', 'Missing card numbers',
-      'Combined value (USD)', 'Bundle candidate'];
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([setHead, ...setsSnapshot()]), 'Sets');
+    XLSX.utils.book_append_sheet(wb, sheetOf(rows.filter(r => r.Cute === 'Yes')), 'Cute');
+    const setHead = ['Set', 'Different cards owned', 'Cards in set', '% complete', 'Missing (count)', 'Missing card numbers',
+      'Combined value (USD)', 'Bundle candidate', 'Total copies'];
+    const copies = {}; rows.forEach(r => { copies[r.Set] = (copies[r.Set] || 0) + 1; });
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet([setHead, ...setsSnapshot().map(r => [...r, copies[r[0]] || 0])]), 'Sets');
     XLSX.writeFile(wb, `pokemon-cards-${stamp().slice(0, 10)}.xlsx`);
   }
 

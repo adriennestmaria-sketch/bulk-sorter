@@ -55,7 +55,13 @@
   <label>Set bundle: cheaper cards from sets you own at least this % of
     <input id="set-bundle" type="number" step="5" min="1" max="100" inputmode="numeric">
   </label>
-  <p class="small">Everything else goes to Bulk lots.</p>
+  <p class="small">Everything else goes to Bulk lots. In grid mode, Singles light up green.</p>
+  <h3>Grid labels</h3>
+  <label class="row"><input id="set-show-sets" type="checkbox"> Show set and number on every card</label>
+  <h3>Cute cards (pink ♥)</h3>
+  <label>Pokémon that count as cute (comma-separated)
+    <textarea id="set-cute" rows="6"></textarea>
+  </label>
   <h3>Google Sheet (optional)</h3>
   <label>Google Sheet web app URL
     <input id="set-sheet-url" type="url" placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off">

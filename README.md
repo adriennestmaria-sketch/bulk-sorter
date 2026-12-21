@@ -20,20 +20,26 @@ Tap **Grid** to switch modes, and tap **One card** to switch back.
 2. Hold or mount the phone overhead, so all the cards fill the screen.
 3. Within a second or two:
    - Cards worth setting aside (Singles, $1+) light up **green** with their price.
+   - **Pink** with **♥ CUTE** means a cute card (baby Pokémon and kawaii favourites) for your cute packs.
    - Every other card gets a faint white outline, meaning it was read and logged.
+   - Every read card shows its set and number underneath, so you can sort into set piles as you go.
    - **Yellow** means check it yourself. **Dashed orange** means it couldn't be read: nudge it straight or cut the glare.
 4. Pull out the green cards, clear the table, and lay out the next 25.
 
 Every card that's read is logged with its set, number, name, rarity, price and group. A card that's briefly covered by your hand isn't logged twice. The top bar shows how many cards on screen have been read.
 
-Tap **Excel** to download the log as an Excel file, sorted by set and number. It has three tabs:
+Tap **Excel** to download the log as an Excel file, sorted by set and number. It has five tabs:
+- **Inventory**: one row per card, with how many copies you have. This answers "how many of each card do we have in each set?"
 - **All cards**: every card you've logged.
 - **Set aside**: just the Singles.
-- **Sets**: how many of each set you have, which numbers are missing, and the combined value.
+- **Cute**: every card flagged cute.
+- **Sets**: for each set, how many different cards and total copies you have, which numbers are missing, and the combined value.
 
 The same data also goes to your Google Sheet if you've connected one (below).
 
-Change what counts as "set aside" with the Singles price in ⚙︎ Settings.
+Change what counts as "set aside" with the Singles price in ⚙︎ Settings. Also in Settings: turn the set labels on or off, and edit the list of cute Pokémon (one name per line or comma-separated).
+
+If you already connected a Google Sheet before the cute flag was added, paste the new `google_sheet_script.gs` into Apps Script and choose **Deploy → Manage deployments → Edit → New version** so the sheet gets the Cute column and tab.
 
 ## Using it (one card at a time)
 

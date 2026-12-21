@@ -4,13 +4,14 @@ const TOKEN = 'change-me';
 
 const HEADERS = ['Scanned at', 'Group', 'Card', 'Set', 'Number', 'Rarity', 'Variant',
                  'Price (USD)', 'Reverse holo price (USD)', 'TCGplayer', 'eBay sold listings',
-                 'Card ID', 'Scan ID'];
+                 'Card ID', 'Scan ID', 'Cute'];
 const SET_HEADERS = ['Set', 'Cards owned', 'Cards in set', '% complete', 'Missing (count, incl. secret rares)',
                      'Missing card numbers', 'Combined value (USD)', 'Bundle candidate'];
 const GROUP_COL = HEADERS.indexOf('Group');
 const SCAN_ID_COL = HEADERS.indexOf('Scan ID') + 1;
 // Rows of these groups also get their own tab.
 const GROUP_TABS = { 'Single': 'Singles', 'Inventory': 'Inventory' };
+const CUTE_COL = HEADERS.indexOf('Cute');
 const COLORS = { 'Single': '#d9f2d9', 'Inventory': '#dbe9ff', 'Set bundle': '#efdcf7',
                  'Check': '#fff2b3', 'No price': '#fff2b3' };
 
@@ -67,10 +68,12 @@ function doPost(e) {
       for (const group in GROUP_TABS) {
         addRows(tab(GROUP_TABS[group], HEADERS), rows.filter(r => groupOf(r) === group));
       }
+      addRows(tab('Cute', HEADERS), rows.filter(r => r[CUTE_COL] === 'Yes'));
     } else if (data.action === 'remove') {
       const ids = data.scanIds.map(String);
       removeIds(tab('All Scans', HEADERS), ids);
       for (const group in GROUP_TABS) removeIds(tab(GROUP_TABS[group], HEADERS), ids);
+      removeIds(tab('Cute', HEADERS), ids);
     } else if (data.action === 'sets') {
       writeSets(data.rows);
     }
